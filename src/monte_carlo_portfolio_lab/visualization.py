@@ -81,7 +81,7 @@ def correlation_heatmap(correlation: pd.DataFrame) -> go.Figure:
 def drawdown_chart(result: SimulationResult) -> go.Figure:
     """Create a chart of median, 5th, and 95th percentile drawdown paths."""
 
-    running_max = result.paths.cummax()
+    running_max = result.paths.cummax().clip(lower=result.initial_capital)
     drawdowns = result.paths / running_max - 1
     bands = drawdowns.quantile([0.05, 0.50, 0.95], axis=1).T
     fig = go.Figure()
@@ -122,7 +122,7 @@ def allocation_bar(
 def max_drawdown_distribution(result: SimulationResult) -> go.Figure:
     """Create a distribution chart for maximum drawdown."""
 
-    drawdowns = maximum_drawdown(result.paths)
+    drawdowns = maximum_drawdown(result.paths, result.initial_capital)
     fig = px.histogram(
         drawdowns,
         nbins=50,

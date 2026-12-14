@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 import numpy as np
@@ -27,6 +27,16 @@ class SimulationConfig:
     mean_shift: float = 0.0
     correlation_stress: float = 0.0
 
+    def __post_init__(self) -> None:
+        if self.horizon_days < 1 or self.simulations < 1:
+            raise SimulationError("Horizon and simulation count must be positive.")
+        if not 0 <= self.correlation_stress <= 1 or self.volatility_multiplier < 0:
+            raise SimulationError(
+                "Invalid correlation stress or volatility multiplier."
+            )
+        if not np.isfinite([self.mean_shift, self.volatility_multiplier]).all():
+            raise SimulationError("Scenario inputs must be finite.")
+
 
 @dataclass(frozen=True)
 class SimulationResult:
@@ -37,6 +47,7 @@ class SimulationResult:
     engine_name: str
     config: SimulationConfig
     initial_capital: float
+    pairing: object | None = None
 
     @property
     def terminal_values(self) -> pd.Series:
@@ -56,6 +67,25 @@ class SimulationEngine(Protocol):
         """Run a simulation and return portfolio paths."""
 
 
+def simulate_pair(
+    engine: SimulationEngine,
+    returns: pd.DataFrame,
+    portfolio: Portfolio,
+    benchmark: Portfolio,
+    config: SimulationConfig,
+) -> tuple[SimulationResult, SimulationResult]:
+    """Replay identical seeded market draws with different allocation vectors."""
+    universe = sorted(set(portfolio.tickers) | set(benchmark.tickers))
+    pairing = object()
+
+    def replay(allocation: Portfolio) -> SimulationResult:
+        weights = allocation.weights.reindex(universe, fill_value=0.0)
+        result = engine.run(returns, replace(allocation, weights=weights), config)
+        return replace(result, pairing=pairing)
+
+    return replay(portfolio), replay(benchmark)
+
+
 class ParametricMonteCarloEngine:
     """Monte Carlo engine using correlated multivariate normal log returns."""
 
@@ -67,6 +97,8 @@ class ParametricMonteCarloEngine:
         """Simulate future portfolio values from mean and covariance estimates."""
 
         aligned = returns.reindex(columns=portfolio.tickers).dropna(how="any")
+        if len(aligned) < 2 or not np.isfinite(aligned.to_numpy()).all():
+            raise SimulationError("Need at least two complete, finite return rows.")
         mean_returns, cov = apply_parametric_scenario(
             aligned.mean(),
             aligned.cov(),
@@ -75,20 +107,25 @@ class ParametricMonteCarloEngine:
             config.correlation_stress,
         )
         rng = np.random.default_rng(config.seed)
+        # Bound temporary asset draws independently of the simulation count.
+        daily = np.empty((config.horizon_days, config.simulations))
+        batch = max(1, 500_000 // (config.simulations * len(portfolio.tickers)))
         try:
-            samples = rng.multivariate_normal(
-                mean_returns.to_numpy(),
-                cov.to_numpy(),
-                size=(config.horizon_days, config.simulations),
-                check_valid="raise",
-            )
-        except ValueError as exc:
+            for start in range(0, config.horizon_days, batch):
+                block = daily[start : start + batch]
+                samples = rng.multivariate_normal(
+                    mean_returns.to_numpy(),
+                    cov.to_numpy(),
+                    size=block.shape,
+                    check_valid="raise",
+                )
+                np.expm1(samples, out=samples)
+                block[:] = samples @ portfolio.weights.to_numpy()
+        except (ValueError, np.linalg.LinAlgError) as exc:
             raise SimulationError(
                 "Covariance matrix is not usable for simulation."
             ) from exc
-
-        weighted_log_returns = samples @ portfolio.weights.to_numpy()
-        return _build_result(weighted_log_returns, portfolio, config, self.name)
+        return _build_result(daily, portfolio, config, self.name)
 
 
 class HistoricalBootstrapEngine:
@@ -102,6 +139,8 @@ class HistoricalBootstrapEngine:
         """Simulate future values by resampling historical return rows."""
 
         aligned = returns.reindex(columns=portfolio.tickers).dropna(how="any")
+        if len(aligned) < 2 or not np.isfinite(aligned.to_numpy()).all():
+            raise SimulationError("Need at least two complete, finite return rows.")
         stressed = apply_return_scenario(
             aligned,
             config.volatility_multiplier,
@@ -111,28 +150,28 @@ class HistoricalBootstrapEngine:
         row_index = rng.integers(
             0, len(stressed), size=(config.horizon_days, config.simulations)
         )
-        sampled = stressed.to_numpy()[row_index]
-        weighted_log_returns = sampled @ portfolio.weights.to_numpy()
-        return _build_result(weighted_log_returns, portfolio, config, self.name)
+        # Only one portfolio return is needed per historical observation.
+        daily = np.expm1(stressed.to_numpy()) @ portfolio.weights.to_numpy()
+        return _build_result(daily[row_index], portfolio, config, self.name)
 
 
 def _build_result(
-    weighted_log_returns: np.ndarray,
+    daily: np.ndarray,
     portfolio: Portfolio,
     config: SimulationConfig,
     engine_name: str,
 ) -> SimulationResult:
-    """Convert simulated daily log returns into value paths."""
+    """Convert simulated daily simple returns into value paths."""
 
-    growth = np.exp(np.cumsum(weighted_log_returns, axis=0))
+    growth = np.cumprod(1 + daily, axis=0)
     values = portfolio.initial_capital * growth
+    if not np.isfinite(values).all() or (values <= 0).any():
+        raise SimulationError("Simulated wealth exceeded numeric limits.")
     index = pd.RangeIndex(1, config.horizon_days + 1, name="day")
     columns = pd.RangeIndex(1, config.simulations + 1, name="simulation")
     return SimulationResult(
         paths=pd.DataFrame(values, index=index, columns=columns),
-        daily_returns=pd.DataFrame(
-            np.exp(weighted_log_returns) - 1, index=index, columns=columns
-        ),
+        daily_returns=pd.DataFrame(daily, index=index, columns=columns),
         engine_name=engine_name,
         config=config,
         initial_capital=portfolio.initial_capital,

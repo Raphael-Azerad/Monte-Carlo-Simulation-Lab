@@ -131,6 +131,10 @@ Correlation stress pushes correlations closer to 1.0, which is useful because di
 
 ## Metrics
 
+For each simulated day both engines compute `sum(w_i * expm1(log_return_i))` before compounding. Weights reset daily without costs. Drawdowns include initial wealth. Correlation stress applies only to parametric draws.
+
+Sharpe and Sortino annualize daily arithmetic excess over the effective daily equivalent of 2% per year (252 sessions). Denominators use sample deviation and RMS shortfall across all days respectively. Undefined ratios are excluded from medians and an empty median is NaN. VaR is the signed lower empirical 5% quantile. CVaR averages exactly the worst 5% of probability mass, fractionally weighting the boundary. Path indices from separate parametric draws do not represent shared market shocks.
+
 Terminal value metrics are calculated across the simulated terminal wealth distribution. Risk ratios and volatility are calculated at the path level first, then summarized across simulated paths.
 
 The dashboard reports:
@@ -146,13 +150,13 @@ The dashboard reports:
 - median path-level Sharpe and Sortino ratios
 - 95% Value at Risk and Conditional Value at Risk based on terminal total returns
 
-Benchmark comparison is distribution-based. The main benchmark metric answers: “What percentage of portfolio simulations finished above the benchmark’s median simulated terminal return?” A pathwise comparison is also calculated internally, but the median benchmark comparison is easier to interpret.
+Benchmark comparison is distribution-based. The main benchmark metric answers: “What percentage of portfolio simulations finished above the benchmark’s median simulated terminal return?” The data tab also compares returns on shared market paths. Use `simulate_pair` to replay the same seeded draws on the ordered union of assets with zero weights for absent holdings. Separate runs omit the pathwise statistic.
 
 ## Installation
 
 ```bash
-git clone https://github.com/Raphael-Azerad/Monte-Carlo-Portfolio-Lab.git
-cd Monte-Carlo-Portfolio-Lab
+git clone https://github.com/Raphael-Azerad/Monte-Carlo-Simulation-Lab.git
+cd Monte-Carlo-Simulation-Lab
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
@@ -188,7 +192,7 @@ Default portfolio:
 ## Project Structure
 
 ```text
-Monte-Carlo-Portfolio-Lab/
+Monte-Carlo-Simulation-Lab/
 ├── app.py
 ├── assets/
 ├── config/
@@ -268,3 +272,14 @@ This repository is prepared for Streamlit Community Cloud.
 ## License
 
 MIT License.
+
+## Offline verification
+
+From the repository root in a fresh Python 3.12 environment, install the tested direct versions and run the suite. Installation requires network access. The dashboard test uses synthetic inputs or bundled examples and checks Streamlit rendering without live quotes.
+
+```bash
+python -m pip install -c constraints-tested.txt -e ".[dev]"
+python -m pytest -q
+```
+
+The constraints file pins direct dependencies only. It is not a full environment lock.

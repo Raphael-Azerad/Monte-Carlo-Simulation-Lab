@@ -27,25 +27,31 @@ def summarize_simulation(
     total_returns = terminal_values / result.initial_capital - 1
     annualized_returns = annualized_path_returns(result)
     path_volatility = annualized_path_volatility(result.daily_returns)
-    downside_volatility = annualized_downside_volatility(result.daily_returns)
-    path_sharpe = (annualized_returns - risk_free_rate) / path_volatility.replace(
-        0, np.nan
-    )
-    path_sortino = (annualized_returns - risk_free_rate) / downside_volatility.replace(
-        0, np.nan
-    )
-    drawdowns = maximum_drawdown(result.paths)
-    var_95 = float(np.percentile(total_returns, 5))
-    cvar_95 = float(total_returns[total_returns <= var_95].mean())
+    if not np.isfinite(risk_free_rate) or risk_free_rate <= -1:
+        raise ValueError("Annual risk-free rate must be finite and above -100%.")
+    hurdle = np.expm1(np.log1p(risk_free_rate) / TRADING_DAYS_PER_YEAR)
+    excess = result.daily_returns - hurdle
+    downside_volatility = annualized_downside_volatility(excess)
+    premium = excess.mean() * TRADING_DAYS_PER_YEAR
+    path_sharpe = premium / path_volatility.replace(0, np.nan)
+    path_sortino = premium / downside_volatility.replace(0, np.nan)
+    drawdowns = maximum_drawdown(result.paths, result.initial_capital)
+    # Empirical inverse CDF and integral over exactly the bottom 5% mass.
+    ordered = np.sort(total_returns.to_numpy())
+    whole, remainder = divmod(len(ordered), 20)
+    var_95 = float(ordered[whole if remainder else whole - 1])
+    cvar_95 = float((20 * ordered[:whole].sum() + remainder * var_95) / len(ordered))
 
     metrics = {
         "expected_terminal_value": float(terminal_values.mean()),
         "median_terminal_value": float(terminal_values.median()),
-        "p05_terminal_value": float(np.percentile(terminal_values, 5)),
+        "p05_terminal_value": float(
+            np.percentile(terminal_values, 5, method="inverted_cdf")
+        ),
         "p25_terminal_value": float(np.percentile(terminal_values, 25)),
         "p75_terminal_value": float(np.percentile(terminal_values, 75)),
         "p95_terminal_value": float(np.percentile(terminal_values, 95)),
-        "p05_terminal_return": float(np.percentile(total_returns, 5)),
+        "p05_terminal_return": var_95,
         "p95_terminal_return": float(np.percentile(total_returns, 95)),
         "probability_of_profit": float(
             (terminal_values > result.initial_capital).mean()
@@ -75,9 +81,10 @@ def summarize_simulation(
         metrics["probability_outperforming_benchmark_median"] = float(
             (total_returns > benchmark_median).mean()
         )
-        metrics["probability_outperforming_benchmark_pathwise"] = float(
-            (total_returns.to_numpy() > benchmark_returns.to_numpy()).mean()
-        )
+        if result.pairing is not None and result.pairing is benchmark_result.pairing:
+            metrics["probability_outperforming_benchmark_pathwise"] = float(
+                (total_returns.to_numpy() > benchmark_returns.to_numpy()).mean()
+            )
         metrics["probability_outperforming_benchmark"] = metrics[
             "probability_outperforming_benchmark_median"
         ]
@@ -94,7 +101,9 @@ def annualized_path_returns(result: SimulationResult) -> pd.Series:
 def annualized_path_volatility(daily_returns: pd.DataFrame) -> pd.Series:
     """Calculate annualized volatility separately for each simulated path."""
 
-    return daily_returns.std(axis=0, ddof=1).fillna(0.0) * np.sqrt(
+    # Exact constants can have tiny positive sample deviations after rounding.
+    sample = daily_returns.std(axis=0, ddof=1)
+    return sample.mask(daily_returns.max() == daily_returns.min(), 0.0) * np.sqrt(
         TRADING_DAYS_PER_YEAR
     )
 
@@ -102,24 +111,22 @@ def annualized_path_volatility(daily_returns: pd.DataFrame) -> pd.Series:
 def annualized_downside_volatility(daily_returns: pd.DataFrame) -> pd.Series:
     """Calculate annualized downside volatility for each simulated path."""
 
-    downside_returns = daily_returns.where(daily_returns < 0)
-    return downside_returns.std(axis=0, ddof=1).fillna(0.0) * np.sqrt(
-        TRADING_DAYS_PER_YEAR
-    )
+    return np.sqrt(daily_returns.clip(upper=0).pow(2).mean() * TRADING_DAYS_PER_YEAR)
 
 
-def maximum_drawdown(paths: pd.DataFrame) -> pd.Series:
-    """Calculate maximum drawdown for each simulated path."""
-
-    running_max = paths.cummax()
+def maximum_drawdown(
+    paths: pd.DataFrame, initial_capital: float | None = None
+) -> pd.Series:
+    """Include starting wealth when paths begin after the first return."""
+    running_max = paths.cummax().clip(lower=initial_capital)
     drawdowns = paths / running_max - 1
     return drawdowns.min(axis=0)
 
 
 def _clean_median(values: pd.Series) -> float:
-    """Return a finite median for path-level ratio metrics."""
+    """Return the median of finite observations or NaN for path-level ratio metrics."""
 
     finite = values.replace([np.inf, -np.inf], np.nan).dropna()
     if finite.empty:
-        return 0.0
+        return float("nan")
     return float(finite.median())

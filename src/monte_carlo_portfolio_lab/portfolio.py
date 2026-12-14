@@ -28,7 +28,7 @@ class Portfolio:
         values = [float(weights[ticker]) for ticker in weights if ticker.strip()]
         series = pd.Series(values, index=tickers, dtype=float)
         normalized_weights, changed = normalize_weights(series)
-        if initial_capital <= 0:
+        if not np.isfinite(initial_capital) or initial_capital <= 0:
             raise PortfolioValidationError("Initial capital must be positive.")
         return cls(
             weights=normalized_weights,
@@ -62,7 +62,7 @@ def normalize_weights(weights: pd.Series) -> tuple[pd.Series, bool]:
         raise PortfolioValidationError("This version supports long-only portfolios.")
 
     total = float(weights.sum())
-    if np.isclose(total, 0):
+    if not np.isfinite(total) or total <= 0:
         raise PortfolioValidationError("Weights must sum to a positive value.")
     normalized = weights / total
     changed = not np.isclose(total, 1.0)

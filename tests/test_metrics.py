@@ -14,6 +14,7 @@ from monte_carlo_portfolio_lab.returns import calculate_log_returns
 from monte_carlo_portfolio_lab.simulation import (
     ParametricMonteCarloEngine,
     SimulationConfig,
+    simulate_pair,
 )
 
 
@@ -67,8 +68,9 @@ def test_var_cvar_and_benchmark_comparison(sample_prices):
     config = SimulationConfig(horizon_days=30, simulations=200, seed=21)
     engine = ParametricMonteCarloEngine()
 
-    result = engine.run(returns, portfolio, config)
-    benchmark_result = engine.run(returns, benchmark, config)
+    result, benchmark_result = simulate_pair(
+        engine, returns, portfolio, benchmark, config
+    )
     metrics = summarize_simulation(
         result, target_return=0.05, benchmark_result=benchmark_result
     )
@@ -76,3 +78,14 @@ def test_var_cvar_and_benchmark_comparison(sample_prices):
     assert metrics["conditional_value_at_risk_95"] <= metrics["value_at_risk_95"]
     assert 0 <= metrics["probability_outperforming_benchmark_median"] <= 1
     assert 0 <= metrics["probability_outperforming_benchmark_pathwise"] <= 1
+
+
+def test_unpaired_runs_do_not_claim_shared_shocks(sample_prices):
+    returns = calculate_log_returns(sample_prices)
+    portfolio = Portfolio.from_mapping({"SPY": 1.0}, 100)
+    engine = ParametricMonteCarloEngine()
+    config = SimulationConfig(5, 20)
+    a, b = simulate_pair(engine, returns, portfolio, portfolio, config)
+    key = "probability_outperforming_benchmark_pathwise"
+    assert summarize_simulation(a, 0, b)[key] == 0
+    assert key not in summarize_simulation(a, 0, engine.run(returns, portfolio, config))

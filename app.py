@@ -23,6 +23,7 @@ from monte_carlo_portfolio_lab.simulation import (
     HistoricalBootstrapEngine,
     ParametricMonteCarloEngine,
     SimulationConfig,
+    simulate_pair,
 )
 from monte_carlo_portfolio_lab.visualization import (
     allocation_bar,
@@ -50,8 +51,8 @@ def main() -> None:
         "and benchmark-relative outcomes. Results are simulations, not forecasts."
     )
 
-    inputs = render_sidebar()
     try:
+        inputs = render_sidebar()
         portfolio = Portfolio.from_mapping(inputs["weights"], inputs["capital"])
         if portfolio.normalized:
             st.warning("Weights were normalized automatically to sum to 100%.")
@@ -60,11 +61,12 @@ def main() -> None:
         with st.spinner("Loading market data and running simulations..."):
             prices = load_prices(all_tickers, inputs["lookback_years"])
             returns = calculate_log_returns(prices)
-            result = run_simulation(returns, portfolio, inputs)
             benchmark = Portfolio.from_mapping(
                 {inputs["benchmark"]: 1.0}, inputs["capital"]
             )
-            benchmark_result = run_simulation(returns, benchmark, inputs)
+            result, benchmark_result = run_simulation(
+                returns, portfolio, inputs, benchmark
+            )
             metrics = summarize_simulation(
                 result,
                 inputs["target_return"],
@@ -178,7 +180,8 @@ def render_sidebar() -> dict[str, object]:
         max_value=0.75,
         value=float(scenario["correlation_stress"]),
         step=0.05,
-        help="Pushes asset correlations closer to 1.0 in stress scenarios.",
+        disabled=engine == "Historical Bootstrap",
+        help="Parametric only. Pushes asset correlations closer to 1.0 in stress scenarios.",
     )
 
     return {
@@ -206,7 +209,10 @@ def load_prices(tickers: list[str], years: int) -> pd.DataFrame:
 
 
 def run_simulation(
-    returns: pd.DataFrame, portfolio: Portfolio, inputs: dict[str, object]
+    returns: pd.DataFrame,
+    portfolio: Portfolio,
+    inputs: dict[str, object],
+    benchmark: Portfolio | None = None,
 ):
     """Run the selected simulation engine."""
 
@@ -223,6 +229,8 @@ def run_simulation(
         if inputs["engine"] == "Parametric Monte Carlo"
         else HistoricalBootstrapEngine()
     )
+    if benchmark is not None:
+        return simulate_pair(engine, returns, portfolio, benchmark, config)
     return engine.run(returns, portfolio, config)
 
 
@@ -231,7 +239,7 @@ def render_metric_cards(metrics: dict[str, float]) -> None:
 
     st.subheader("Simulation Summary")
     st.caption(
-        "Metrics summarize simulated path outcomes. Volatility, Sharpe, Sortino, "
+        "Daily rebalancing assumes zero costs. Ratios use a 2% effective annual hurdle. Volatility, Sharpe, Sortino, "
         "and drawdown are calculated per path before being summarized."
     )
     columns = st.columns(4)
@@ -242,7 +250,7 @@ def render_metric_cards(metrics: dict[str, float]) -> None:
         ("Profit Probability", _percent(metrics["probability_of_profit"])),
         ("Target Probability", _percent(metrics["probability_target_return"])),
         (
-            "Beat SPY Median",
+            "Beat Benchmark Median",
             _percent(metrics["probability_outperforming_benchmark_median"]),
         ),
         ("Median Volatility", _percent(metrics["annualized_volatility"])),
@@ -273,8 +281,8 @@ def render_results(
 
     with tab_risk:
         st.caption(
-            "Drawdown and correlation views focus on downside behavior and "
-            "asset co-movement under the selected scenario."
+            "Drawdown uses simulated returns. The heatmap shows historical "
+            "asset correlations before scenario stress."
         )
         left, right = st.columns(2)
         left.plotly_chart(drawdown_chart(result), use_container_width=True)
@@ -284,6 +292,16 @@ def render_results(
         )
 
     with tab_data:
+        st.metric(
+            "Beat benchmark on shared market paths",
+            _percent(metrics["probability_outperforming_benchmark_pathwise"]),
+        )
+        st.caption(
+            "This compares each simulated outcome with the benchmark under the same shocks. The summary card compares against a fixed median."
+        )
+        st.caption(
+            "VaR is the signed lower 5% empirical return. CVaR averages the worst 5% of returns. Blank ratios have no valid denominator."
+        )
         metric_table = pd.Series(metrics).rename("value").to_frame()
         st.dataframe(metric_table, use_container_width=True)
         st.dataframe(
@@ -347,6 +365,8 @@ def render_methodology() -> None:
 
 
 def _parse_weights(tickers: list[str], weights_text: str) -> dict[str, float]:
+    if len(set(tickers)) != len(tickers):
+        raise PortfolioValidationError("Enter each ticker only once.")
     values = [
         float(value.strip()) / 100 for value in weights_text.split(",") if value.strip()
     ]

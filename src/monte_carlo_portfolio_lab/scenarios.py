@@ -17,13 +17,11 @@ def apply_parametric_scenario(
 
     stressed_mean = mean_returns + mean_shift / 252
     vol = np.sqrt(np.diag(covariance.to_numpy()))
-    corr = covariance.to_numpy() / np.outer(vol, vol)
-    corr = np.nan_to_num(corr, nan=0.0)
-    if correlation_stress:
-        corr = corr + (1 - corr) * correlation_stress
-        np.fill_diagonal(corr, 1.0)
-    stressed_vol = vol * volatility_multiplier
-    stressed_cov = corr * np.outer(stressed_vol, stressed_vol)
+    # Convex combination with perfect correlation also handles constant assets.
+    stressed_cov = (
+        (1 - correlation_stress) * covariance.to_numpy()
+        + correlation_stress * np.outer(vol, vol)
+    ) * volatility_multiplier**2
     return stressed_mean, pd.DataFrame(
         stressed_cov, index=covariance.index, columns=covariance.columns
     )
